@@ -452,6 +452,19 @@ fn android_checked_call(
 #[cfg(android_observer)]
 #[inline(never)]
 fn android_complete(sequence: u64, result: u64, token: u64, status: native_status) -> u64 {
+    android_complete_with_count(sequence, result, token, status, 0)
+}
+
+// Entropy delivery is the one completion that also acknowledges a copy.
+#[cfg(android_observer)]
+#[inline(never)]
+fn android_complete_with_count(
+    sequence: u64,
+    result: u64,
+    token: u64,
+    status: native_status,
+    copied: u64,
+) -> u64 {
     let receipt = if status == native_status::ok {
         sequence
     } else {
@@ -469,7 +482,7 @@ fn android_complete(sequence: u64, result: u64, token: u64, status: native_statu
         ],
         status,
         receipt,
-        0,
+        copied,
     )
 }
 
@@ -776,18 +789,11 @@ fn android_entropy(
     );
     android_complete(sequence, entropy_bytes - 1, token, native_status::invalid);
     // This delayed receipt must also acknowledge the full copied length.
-    let receipt = android_checked_call(
-        complete_operation,
-        [
-            sequence,
-            entropy_bytes,
-            completion_action::return_to_caller as u64,
-            token,
-            0,
-            0,
-        ],
-        native_status::ok,
+    let receipt = android_complete_with_count(
         sequence,
+        entropy_bytes,
+        token,
+        native_status::ok,
         entropy_bytes,
     );
     let next = request();
@@ -820,6 +826,11 @@ fn android_second_mapping(
     android_name_mapping(name, receipt, base, intent.byte_length(), scenario)
 }
 
+#[cfg(android_observer)]
+const stack_guard_bytes: u64 = 16_384;
+#[cfg(android_observer)]
+const signal_stack_bytes: u64 = 32_768;
+
 // PR_SET_VMA, PR_SET_VMA_ANON_NAME. Bionic passes the same address and
 // byte count as the second allocation. The supervisor reads the live label.
 #[cfg(android_observer)]
@@ -831,18 +842,12 @@ fn android_name_mapping(
     scenario: u64,
 ) -> u64 {
     android_require(receipt == 9);
-    android_require(matches!(
-        name.arguments(),
-        [0x5356_4d41, 0, address, length, 0x6000_1789, 0]
-            if address == base && length == bytes
-    ));
-    let receipt = android_zero_reply(name.sequence());
+    android_require_name(&name, base, bytes, 0x6000_1789);
+
     // Only the pid is an input to sched_getscheduler. The supervisor
     // withholds unrelated registers after random-state initialization.
-    let next = request();
-    android_require(
-        next.sequence() == receipt + 1 && next.number() == 145 && next.arguments()[0] == 0,
-    );
+    let next = android_zero_then(name.sequence(), 145);
+    android_require(next.arguments()[0] == 0);
     if scenario == 9 {
         return next.sequence();
     }
@@ -859,29 +864,78 @@ fn android_name_mapping(
     }
     // The guard alone is too short. A reply reusing the still-live
     // random-state address cannot complete this new allocation either.
-    let (stack, receipt) =
-        android_publish_mapping(intent, 16_384, 6 << 30, intent.byte_length(), base);
+    let (stack, receipt) = android_publish_mapping(
+        intent,
+        stack_guard_bytes,
+        6 << 30,
+        intent.byte_length(),
+        base,
+    );
     let protection = request();
     android_require(protection.sequence() == receipt + 1 && protection.number() == 10);
     android_require(
-        matches!(protection.arguments(), [address, 16_384, 0, 0, 0, 0] if address == stack),
+        matches!(protection.arguments(), [address, stack_guard_bytes, 0, 0, 0, 0] if address == stack),
     );
     if scenario == 11 {
         return protection.sequence();
     }
     // Return success only for the four-page guard at the start of the
-    // allocation just published. Leave sigaltstack pending.
-    let receipt = android_zero_reply(protection.sequence());
-    let next = request();
-    android_require(next.sequence() == receipt + 1 && next.number() == 131);
+    // allocation just published.
+    let next = android_zero_then(protection.sequence(), 131);
     android_require(matches!(
         next.arguments(),
         [0x7fff_0000_e930, 0, 0, 0, 0, 0]
     ));
-    next.sequence()
+    if scenario == 12 {
+        return next.sequence();
+    }
+    android_register_altstack(next.sequence(), next.arguments()[0], stack)
 }
 
-// Naming, scheduler and stack protection reject result 1 first. The
+#[cfg(android_observer)]
+#[inline(never)]
+fn android_register_altstack(sequence: u64, address: u64, stack: u64) -> u64 {
+    // The x86-64 stack_t record contains ss_sp, a 32-bit ss_flags
+    // followed by padding, and ss_size. Accept only the entire writable
+    // suffix of this launch's guarded allocation.
+    let mut descriptor = [u64::MAX; 3];
+    android_read(
+        sequence,
+        address,
+        descriptor.as_mut_ptr() as u64,
+        core::mem::size_of_val(&descriptor) as u64,
+        native_status::ok,
+    );
+    let suffix = stack + stack_guard_bytes;
+    android_require(
+        descriptor[0] == suffix && descriptor[1] as u32 == 0 && descriptor[2] == signal_stack_bytes,
+    );
+    let name = android_zero_then(sequence, 157);
+    // Hold PR_SET_VMA for this suffix without reading the label.
+    android_require_name(&name, suffix, signal_stack_bytes, 0x6000_89c6);
+    name.sequence()
+}
+
+#[cfg(android_observer)]
+#[inline(never)]
+fn android_require_name(name: &invocation, base: u64, bytes: u64, label: u64) {
+    android_require(matches!(
+        name.arguments(),
+        [0x5356_4d41, 0, address, length, pointer, 0]
+            if address == base && length == bytes && pointer == label
+    ));
+}
+
+#[cfg(android_observer)]
+#[inline(never)]
+fn android_zero_then(sequence: u64, number: u64) -> invocation {
+    let receipt = android_zero_reply(sequence);
+    let next = request();
+    android_require(next.sequence() == receipt + 1 && next.number() == number);
+    next
+}
+
+// Naming, scheduler, guard and alternate stack reject result 1 first. The
 // successful zero reply must acknowledge the pending sequence.
 #[cfg(android_observer)]
 #[inline(never)]
@@ -893,7 +947,7 @@ fn android_zero_reply(sequence: u64) -> u64 {
 #[cfg(android_observer)]
 #[unsafe(no_mangle)]
 extern "C" fn anomalous_linux_veil_run(role: u64, scenario: u64) -> ! {
-    android_require(matches!(role, 1 | 2) && scenario <= 12);
+    android_require(matches!(role, 1 | 2) && scenario <= 13);
     // SAFETY: The initialized canary follows the inert 128-byte prefix.
     android_require(
         unsafe { ptr::read_volatile(ptr::addr_of!(anomalous_linux_veil_data_canary)) }

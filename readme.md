@@ -17,14 +17,17 @@ edit the mounted checkout and run these commands from this unit's directory.
 
 ## Android linker checkpoint
 
-Release `v1-rc.2` adds a thirteenth launch of the pinned Android 16
-x86-64 linker. The twelfth launch still stops when Bionic requests
-`mprotect(stack, 16384, PROT_NONE)`. The new launch checks that the
-address belongs to the 48 KiB allocation just returned, proposes result
-1 to exercise the refusal path, then completes the request with zero.
-The kernel enforces the guard on the first four pages. The observer
-checks the receipt, the projected pointer and the null second argument,
-then leaves `sigaltstack` pending.
+Candidate `v1-rc.3` adds a fourteenth launch of the pinned Android 16
+x86-64 linker. Launch twelve still stops at `mprotect`. Launch thirteen
+protects the first 16 KiB of the 48 KiB allocation and stops at
+`sigaltstack`.
+
+In launch fourteen the observer reads Bionic's 24-byte `stack_t` under
+the pending call. It checks that the base and size select the entire
+32 KiB writable suffix and that the flags are zero. After a rejected
+result of 1, the observer checks the successful registration receipt
+and holds the subsequent `prctl` request to name that range. Signal
+delivery and application entry remain open.
 
 Use the [Android fixture instructions](https://github.com/exec-software/exec-anomalous-tools-android-ndk/blob/main/README.md)
 to set `ANOMALOUS_ANDROID_PROGRAM` and `ANOMALOUS_ANDROID_RUNTIME`.
