@@ -423,7 +423,14 @@ fn consume_file_source(sequence: u64) {
     check_source_canaries(0);
 }
 
-// Keep Android assertions on one panic path so the observer fits one RX page.
+// The guest reports a common failure instruction for every invalid
+// exchange. Keep one failure path in the single-page observer, too.
+#[cfg(android_observer)]
+#[inline(always)]
+fn android_require(valid: bool) {
+    assert!(valid);
+}
+
 // All staged Android replies, including negative probes, check the complete
 // native receipt. Keep one copy of the gate and comparison for each profile.
 #[cfg(android_observer)]
@@ -436,7 +443,9 @@ fn android_checked_call(
     auxiliary: u64,
 ) -> u64 {
     let reply = call(operation, arguments);
-    assert!(reply.status == status as u64 && reply.value == value && reply.auxiliary == auxiliary);
+    android_require(
+        reply.status == status as u64 && reply.value == value && reply.auxiliary == auxiliary,
+    );
     reply.value
 }
 
@@ -540,7 +549,7 @@ fn android_thread_pointer(first: invocation, scenario: u64) -> u64 {
         length,
         native_status::ok,
     );
-    assert!(block[0] == base && block[1] == 0x6019_d088 && block[8] == 0x6001_5058);
+    android_require(block[0] == base && block[1] == 0x6019_d088 && block[8] == 0x6001_5058);
     let token = android_address_stage(caller_fs_stage_operation, sequence, base, native_status::ok);
 
     // The wrong token must leave the real proposal pending. The exact
@@ -551,7 +560,7 @@ fn android_thread_pointer(first: invocation, scenario: u64) -> u64 {
     if scenario >= 2 {
         android_identity(second, acknowledged, token, scenario)
     } else {
-        assert!(second.sequence() == 2 && second.number() == 39); // getpid
+        android_require(second.sequence() == 2 && second.number() == 39); // getpid
         second.sequence()
     }
 }
@@ -688,7 +697,7 @@ fn android_register(
     let acknowledged = android_complete(gettid.sequence(), same_tid, 0, native_status::ok);
     let access = request();
     if scenario == 5 {
-        assert!(access.sequence() == 7);
+        android_require(access.sequence() == 7);
         return access.sequence();
     }
     android_access(access, acknowledged, mapping_base, token, scenario)
@@ -719,7 +728,7 @@ fn android_access(
             for byte in &bytes {
                 // SAFETY: This task retains the initialized destination
                 // across both calls. Observe each byte after each refusal.
-                assert!(unsafe { ptr::read_volatile(byte) } == 0xa5);
+                android_require(unsafe { ptr::read_volatile(byte) } == 0xa5);
             }
         }
         read(sequence, address, native_status::ok);
@@ -730,7 +739,7 @@ fn android_access(
     let receipt = android_complete(sequence, result, 0, native_status::ok);
     let next = request();
     if scenario == 6 {
-        assert!(next.sequence() == 8);
+        android_require(next.sequence() == 8);
         return next.sequence();
     }
     android_entropy(next, receipt, mapping_base, scenario)
@@ -783,7 +792,7 @@ fn android_entropy(
     );
     let next = request();
     if scenario == 7 {
-        assert!(next.sequence() == 9);
+        android_require(next.sequence() == 9);
         return next.sequence();
     }
     android_second_mapping(next, receipt, mapping_base, scenario)
@@ -804,7 +813,7 @@ fn android_second_mapping(
     let (base, receipt) =
         android_publish_mapping(intent, page_size, 0x1_4000_0000, page_size, first_base);
     let name = request();
-    assert!(name.sequence() == 10 && name.number() == 157); // prctl
+    android_require(name.sequence() == 10 && name.number() == 157); // prctl
     if scenario == 8 {
         return name.sequence();
     }
@@ -821,8 +830,8 @@ fn android_name_mapping(
     bytes: u64,
     scenario: u64,
 ) -> u64 {
-    assert!(receipt == 9);
-    assert!(matches!(
+    android_require(receipt == 9);
+    android_require(matches!(
         name.arguments(),
         [0x5356_4d41, 0, address, length, 0x6000_1789, 0]
             if address == base && length == bytes
@@ -831,7 +840,9 @@ fn android_name_mapping(
     // Only the pid is an input to sched_getscheduler. The supervisor
     // withholds unrelated registers after random-state initialization.
     let next = request();
-    assert!(next.sequence() == receipt + 1 && next.number() == 145 && next.arguments()[0] == 0);
+    android_require(
+        next.sequence() == receipt + 1 && next.number() == 145 && next.arguments()[0] == 0,
+    );
     if scenario == 9 {
         return next.sequence();
     }
@@ -851,12 +862,26 @@ fn android_name_mapping(
     let (stack, receipt) =
         android_publish_mapping(intent, 16_384, 6 << 30, intent.byte_length(), base);
     let protection = request();
-    assert!(protection.sequence() == receipt + 1 && protection.number() == 10);
-    assert!(matches!(protection.arguments(), [address, 16_384, 0, 0, 0, 0] if address == stack));
-    protection.sequence()
+    android_require(protection.sequence() == receipt + 1 && protection.number() == 10);
+    android_require(
+        matches!(protection.arguments(), [address, 16_384, 0, 0, 0, 0] if address == stack),
+    );
+    if scenario == 11 {
+        return protection.sequence();
+    }
+    // Return success only for the four-page guard at the start of the
+    // allocation just published. Leave sigaltstack pending.
+    let receipt = android_zero_reply(protection.sequence());
+    let next = request();
+    android_require(next.sequence() == receipt + 1 && next.number() == 131);
+    android_require(matches!(
+        next.arguments(),
+        [0x7fff_0000_e930, 0, 0, 0, 0, 0]
+    ));
+    next.sequence()
 }
 
-// Naming and the scheduling query both reject result 1 first. The
+// Naming, scheduler and stack protection reject result 1 first. The
 // successful zero reply must acknowledge the pending sequence.
 #[cfg(android_observer)]
 #[inline(never)]
@@ -868,19 +893,19 @@ fn android_zero_reply(sequence: u64) -> u64 {
 #[cfg(android_observer)]
 #[unsafe(no_mangle)]
 extern "C" fn anomalous_linux_veil_run(role: u64, scenario: u64) -> ! {
-    assert!(matches!(role, 1 | 2) && scenario <= 11);
+    android_require(matches!(role, 1 | 2) && scenario <= 12);
     // SAFETY: The initialized canary follows the inert 128-byte prefix.
-    assert!(
+    android_require(
         unsafe { ptr::read_volatile(ptr::addr_of!(anomalous_linux_veil_data_canary)) }
-            == 0x454c_465f_4441_5441
+            == 0x454c_465f_4441_5441,
     );
     if role == 1 {
         call(5, [0; 6]);
         panic!("native peer exit returned");
     }
     let first = request();
-    assert!(first.sequence() == 1 && first.number() == 158);
-    assert!(matches!(
+    android_require(first.sequence() == 1 && first.number() == 158);
+    android_require(matches!(
         first.arguments(),
         [0x1002, 0x7fff_0000_fe28, 0, 0, 0, 0]
     ));
