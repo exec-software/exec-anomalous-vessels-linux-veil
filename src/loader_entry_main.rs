@@ -112,12 +112,11 @@ fn request() -> invocation {
         request_operation,
         [bytes.as_mut_ptr() as u64, request_size as u64, 0, 0, 0, 0],
     );
-    assert_eq!(result.status, native_status::ok as u64);
+    // Both profiles have one failure instruction. Compare each receipt field
+    // directly so the one-page Android observer needs no tuple diagnostics.
+    assert!(result.status == native_status::ok as u64);
     let request = invocation::decode(&bytes).expect("invalid copied Linux invocation");
-    assert_eq!(
-        (result.value, result.auxiliary),
-        (request.sequence(), request_size as u64)
-    );
+    assert!(result.value == request.sequence() && result.auxiliary == request_size as u64);
     request
 }
 
@@ -895,11 +894,16 @@ fn android_name_mapping(
     if scenario == 14 {
         return protection.sequence();
     }
-    // Only the new label request is held. It covers the anonymous
-    // zero-filled tail of the next writable load segment.
+    // Name only the zero-fill part of the following writable load.
     let name = android_zero_then(protection.sequence(), 157);
     android_require_name(&name, 0x6018_d000, 114_688, 0x6000_d478);
-    name.sequence()
+    if scenario == 15 {
+        return name.sequence();
+    }
+    // The next protection request selects four pages inside that range.
+    let protection = android_zero_then(name.sequence(), 10);
+    android_require_arguments(&protection, 0x6019_8000, 16_384, 1);
+    protection.sequence()
 }
 
 // Share the full tuple check for requests with up to three inputs.
@@ -968,7 +972,7 @@ fn android_zero_reply(sequence: u64) -> u64 {
 #[cfg(android_observer)]
 #[unsafe(no_mangle)]
 extern "C" fn anomalous_linux_veil_run(role: u64, scenario: u64) -> ! {
-    android_require(matches!(role, 1 | 2) && scenario <= 15);
+    android_require(matches!(role, 1 | 2) && scenario <= 16);
     // SAFETY: The initialized canary follows the inert 128-byte prefix.
     android_require(
         unsafe { ptr::read_volatile(ptr::addr_of!(anomalous_linux_veil_data_canary)) }

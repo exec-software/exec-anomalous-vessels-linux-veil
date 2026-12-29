@@ -19,7 +19,7 @@ edit the mounted checkout and run these commands from this unit's directory.
 
 ## Android linker checkpoint
 
-Candidate `v1-rc.5` adds a sixteenth launch of the pinned Android 16
+Candidate `v1-rc.6` adds a seventeenth launch of the pinned Android 16
 x86-64 linker. Launch twelve stops at `mprotect`. Launch thirteen protects
 the first 16 KiB of the 48 KiB allocation and stops at `sigaltstack`.
 
@@ -37,7 +37,13 @@ PROT_READ)`.
 Launch sixteen verifies that the same protection request rejects 1
 and accepts 0. The ten RELRO pages become read-only. The observer then
 holds request 17, a `prctl` to name 114,688 bytes at `0x6018d000`
-as `.bss`. The request stays unanswered. Signal delivery and entry
+as `.bss`.
+
+Launch seventeen checks that the naming request rejects 1 and accepts
+0. The label covers the zero-fill portion of the writable segment,
+including the live thread ID word. Bionic then requests read-only
+access for four pages inside that range. The observer holds request
+18, `mprotect(0x60198000, 16384, PROT_READ)`. Signal delivery and entry
 into the dynamic program remain open.
 
 Use the [Android fixture instructions](https://github.com/exec-software/exec-anomalous-tools-android-ndk/blob/main/README.md)
