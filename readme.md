@@ -19,7 +19,7 @@ edit the mounted checkout and run these commands from this unit's directory.
 
 ## Android linker checkpoint
 
-Candidate `v1-rc.4` adds a fifteenth launch of the pinned Android 16
+Candidate `v1-rc.5` adds a sixteenth launch of the pinned Android 16
 x86-64 linker. Launch twelve stops at `mprotect`. Launch thirteen protects
 the first 16 KiB of the 48 KiB allocation and stops at `sigaltstack`.
 
@@ -32,8 +32,13 @@ and holds the subsequent `prctl` request to name that range.
 Launch fifteen checks the same range and label pointer. The supervisor
 reads the live label. The observer verifies that the naming call rejects
 1 and accepts 0, then holds request 16, `mprotect(0x60180000, 40960,
-PROT_READ)`. The test stops before changing those permissions. Signal
-delivery and application entry remain open.
+PROT_READ)`.
+
+Launch sixteen verifies that the same protection request rejects 1
+and accepts 0. The ten RELRO pages become read-only. The observer then
+holds request 17, a `prctl` to name 114,688 bytes at `0x6018d000`
+as `.bss`. The request stays unanswered. Signal delivery and entry
+into the dynamic program remain open.
 
 Use the [Android fixture instructions](https://github.com/exec-software/exec-anomalous-tools-android-ndk/blob/main/README.md)
 to set `ANOMALOUS_ANDROID_PROGRAM` and `ANOMALOUS_ANDROID_RUNTIME`.
