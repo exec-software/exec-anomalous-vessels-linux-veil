@@ -1,7 +1,9 @@
 # anomalous-vessels-linux-veil
 
-Linux compatibility service for guest processes. This unit mounts at `vessels/linux-veil` in
-[Anomalous](https://github.com/exec-software/exec-anomalous).
+This pre-alpha service handles selected Linux system calls for guest
+processes in [Anomalous](https://github.com/exec-software/exec-anomalous).
+It mounts at `vessels/linux-veil`. An opt-in test profile observes the
+Android linker as it initializes its first thread.
 
 ## Build and test
 
@@ -17,16 +19,20 @@ edit the mounted checkout and run these commands from this unit's directory.
 
 ## Android linker checkpoint
 
-Candidate `v1-rc.3` adds a fourteenth launch of the pinned Android 16
-x86-64 linker. Launch twelve still stops at `mprotect`. Launch thirteen
-protects the first 16 KiB of the 48 KiB allocation and stops at
-`sigaltstack`.
+Candidate `v1-rc.4` adds a fifteenth launch of the pinned Android 16
+x86-64 linker. Launch twelve stops at `mprotect`. Launch thirteen protects
+the first 16 KiB of the 48 KiB allocation and stops at `sigaltstack`.
 
 In launch fourteen the observer reads Bionic's 24-byte `stack_t` under
 the pending call. It checks that the base and size select the entire
 32 KiB writable suffix and that the flags are zero. After a rejected
 result of 1, the observer checks the successful registration receipt
-and holds the subsequent `prctl` request to name that range. Signal
+and holds the subsequent `prctl` request to name that range.
+
+Launch fifteen checks the same range and label pointer. The supervisor
+reads the live label. The observer verifies that the naming call rejects
+1 and accepts 0, then holds request 16, `mprotect(0x60180000, 40960,
+PROT_READ)`. The test stops before changing those permissions. Signal
 delivery and application entry remain open.
 
 Use the [Android fixture instructions](https://github.com/exec-software/exec-anomalous-tools-android-ndk/blob/main/README.md)

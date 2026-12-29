@@ -873,23 +873,37 @@ fn android_name_mapping(
     );
     let protection = request();
     android_require(protection.sequence() == receipt + 1 && protection.number() == 10);
-    android_require(
-        matches!(protection.arguments(), [address, stack_guard_bytes, 0, 0, 0, 0] if address == stack),
-    );
+    android_require_arguments(&protection, stack, stack_guard_bytes, 0);
     if scenario == 11 {
         return protection.sequence();
     }
     // Return success only for the four-page guard at the start of the
     // allocation just published.
     let next = android_zero_then(protection.sequence(), 131);
-    android_require(matches!(
-        next.arguments(),
-        [0x7fff_0000_e930, 0, 0, 0, 0, 0]
-    ));
+    android_require_arguments(&next, 0x7fff_0000_e930, 0, 0);
     if scenario == 12 {
         return next.sequence();
     }
-    android_register_altstack(next.sequence(), next.arguments()[0], stack)
+    let name_sequence = android_register_altstack(next.sequence(), next.arguments()[0], stack);
+    if scenario == 13 {
+        return name_sequence;
+    }
+    // The supervisor verifies the live label. After naming the stack,
+    // hold the linker's read-only protection request without applying it.
+    let protection = android_zero_then(name_sequence, 10);
+    android_require_arguments(&protection, 0x6018_0000, 40_960, 1);
+    protection.sequence()
+}
+
+// Share the full tuple check for requests with up to three inputs.
+// The one-page observer requires every unused word to be zero.
+#[cfg(android_observer)]
+#[inline(never)]
+fn android_require_arguments(request: &invocation, first: u64, second: u64, third: u64) {
+    android_require(matches!(
+        request.arguments(),
+        [a, b, c, 0, 0, 0] if a == first && b == second && c == third
+    ));
 }
 
 #[cfg(android_observer)]
@@ -911,7 +925,7 @@ fn android_register_altstack(sequence: u64, address: u64, stack: u64) -> u64 {
         descriptor[0] == suffix && descriptor[1] as u32 == 0 && descriptor[2] == signal_stack_bytes,
     );
     let name = android_zero_then(sequence, 157);
-    // Hold PR_SET_VMA for this suffix without reading the label.
+    // PR_SET_VMA must name exactly the registered suffix.
     android_require_name(&name, suffix, signal_stack_bytes, 0x6000_89c6);
     name.sequence()
 }
@@ -947,7 +961,7 @@ fn android_zero_reply(sequence: u64) -> u64 {
 #[cfg(android_observer)]
 #[unsafe(no_mangle)]
 extern "C" fn anomalous_linux_veil_run(role: u64, scenario: u64) -> ! {
-    android_require(matches!(role, 1 | 2) && scenario <= 13);
+    android_require(matches!(role, 1 | 2) && scenario <= 14);
     // SAFETY: The initialized canary follows the inert 128-byte prefix.
     android_require(
         unsafe { ptr::read_volatile(ptr::addr_of!(anomalous_linux_veil_data_canary)) }
@@ -959,10 +973,7 @@ extern "C" fn anomalous_linux_veil_run(role: u64, scenario: u64) -> ! {
     }
     let first = request();
     android_require(first.sequence() == 1 && first.number() == 158);
-    android_require(matches!(
-        first.arguments(),
-        [0x1002, 0x7fff_0000_fe28, 0, 0, 0, 0]
-    ));
+    android_require_arguments(&first, 0x1002, 0x7fff_0000_fe28, 0);
     let held = if scenario == 0 {
         first.sequence()
     } else {
