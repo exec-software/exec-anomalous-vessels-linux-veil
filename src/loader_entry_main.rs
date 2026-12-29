@@ -888,11 +888,18 @@ fn android_name_mapping(
     if scenario == 13 {
         return name_sequence;
     }
-    // The supervisor verifies the live label. After naming the stack,
-    // hold the linker's read-only protection request without applying it.
+    // The supervisor verifies the live stack label. Bionic then requests
+    // read-only protection for the ten RELRO pages of the interpreter.
     let protection = android_zero_then(name_sequence, 10);
     android_require_arguments(&protection, 0x6018_0000, 40_960, 1);
-    protection.sequence()
+    if scenario == 14 {
+        return protection.sequence();
+    }
+    // Only the new label request is held. It covers the anonymous
+    // zero-filled tail of the next writable load segment.
+    let name = android_zero_then(protection.sequence(), 157);
+    android_require_name(&name, 0x6018_d000, 114_688, 0x6000_d478);
+    name.sequence()
 }
 
 // Share the full tuple check for requests with up to three inputs.
@@ -949,8 +956,8 @@ fn android_zero_then(sequence: u64, number: u64) -> invocation {
     next
 }
 
-// Naming, scheduler, guard and alternate stack reject result 1 first. The
-// successful zero reply must acknowledge the pending sequence.
+// Reject result 1 before each zero reply. Only a receipt for the pending
+// sequence lets the observer advance to the next request.
 #[cfg(android_observer)]
 #[inline(never)]
 fn android_zero_reply(sequence: u64) -> u64 {
@@ -961,7 +968,7 @@ fn android_zero_reply(sequence: u64) -> u64 {
 #[cfg(android_observer)]
 #[unsafe(no_mangle)]
 extern "C" fn anomalous_linux_veil_run(role: u64, scenario: u64) -> ! {
-    android_require(matches!(role, 1 | 2) && scenario <= 14);
+    android_require(matches!(role, 1 | 2) && scenario <= 15);
     // SAFETY: The initialized canary follows the inert 128-byte prefix.
     android_require(
         unsafe { ptr::read_volatile(ptr::addr_of!(anomalous_linux_veil_data_canary)) }
