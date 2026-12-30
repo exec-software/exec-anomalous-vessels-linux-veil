@@ -19,7 +19,7 @@ edit the mounted checkout and run these commands from this unit's directory.
 
 ## Android linker checkpoint
 
-Candidate `v1-rc.7` adds an eighteenth launch of the pinned Android 16
+Candidate `v1-rc.8` adds a nineteenth launch of the pinned Android 16
 x86-64 linker. Launch twelve stops at `mprotect`. Launch thirteen protects
 the first 16 KiB of the 48 KiB allocation and stops at `sigaltstack`.
 
@@ -50,8 +50,16 @@ Requests 18 through 20 cover the same four pages. Bionic asks for
 read-only access, restores write access, then makes the pages read-only
 again. Each request must reject 1 and accept 0. The observer checks the
 receipt for each transition and holds request 21, `gettid()`, with all
-six argument words cleared. Signal delivery and entry into the dynamic
-program remain open.
+six argument words cleared.
+
+Launch nineteen checks two consecutive `gettid()` requests. Each must
+expose six zero argument words, reject 2 and return the same thread ID
+of 1 registered earlier in this launch. Both replies use a zero token.
+The observer checks each receipt before advancing. It holds request 23,
+`mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)`,
+including the zero-extended descriptor in R8. The requested page remains
+unallocated. Signal delivery and entry into the dynamic program remain
+open.
 
 Use the [Android fixture instructions](https://github.com/exec-software/exec-anomalous-tools-android-ndk/blob/main/README.md)
 to set `ANOMALOUS_ANDROID_PROGRAM` and `ANOMALOUS_ANDROID_RUNTIME`.
