@@ -19,7 +19,7 @@ edit the mounted checkout and run these commands from this unit's directory.
 
 ## Android linker checkpoint
 
-Candidate `v1-rc.8` adds a nineteenth launch of the pinned Android 16
+Version `v9` adds a nineteenth launch of the pinned Android 16
 x86-64 linker. Launch twelve stops at `mprotect`. Launch thirteen protects
 the first 16 KiB of the 48 KiB allocation and stops at `sigaltstack`.
 
