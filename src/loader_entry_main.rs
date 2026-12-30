@@ -568,11 +568,10 @@ fn android_thread_pointer(first: invocation, scenario: u64) -> u64 {
     // completion returns here only after the caller's next SYSCALL.
     android_complete(sequence, 0, token + 1, native_status::invalid);
     let acknowledged = android_complete(sequence, 0, token, native_status::ok);
-    let second = request();
+    let second = android_request(2, 39); // getpid
     if scenario >= 2 {
         android_identity(second, acknowledged, token, scenario)
     } else {
-        android_require(second.sequence() == 2 && second.number() == 39); // getpid
         second.sequence()
     }
 }
@@ -817,8 +816,7 @@ fn android_second_mapping(
     // different placements. Neither can complete this allocation.
     let (base, receipt) =
         android_publish_mapping(intent, page_size, 0x1_4000_0000, page_size, first_base);
-    let name = request();
-    android_require(name.sequence() == 10 && name.number() == 157); // prctl
+    let name = android_request(10, 157); // prctl
     if scenario == 8 {
         return name.sequence();
     }
@@ -845,14 +843,13 @@ fn android_name_mapping(
 
     // Only the pid is an input to sched_getscheduler. The supervisor
     // withholds unrelated registers after random-state initialization.
-    let next = android_zero_then(name.sequence(), 145);
-    android_require(next.arguments()[0] == 0);
+    let next = android_zero_then_args(name.sequence(), 145, 0, 0, 0);
     if scenario == 9 {
-        return next.sequence();
+        return next;
     }
     // The fixture has one ordinary thread. Return SCHED_OTHER (0) without
     // querying or changing the host scheduler.
-    let receipt = android_zero_reply(next.sequence());
+    let receipt = android_zero_reply(next);
     let allocation = request();
     let intent = anomalous_veil_protocol::loader_anonymous_policy::android_stack_mapping(
         allocation, receipt,
@@ -870,40 +867,55 @@ fn android_name_mapping(
         intent.byte_length(),
         base,
     );
-    let protection = request();
-    android_require(protection.sequence() == receipt + 1 && protection.number() == 10);
+    let protection = android_request(receipt + 1, 10);
     android_require_arguments(&protection, stack, stack_guard_bytes, 0);
     if scenario == 11 {
         return protection.sequence();
     }
     // Return success only for the four-page guard at the start of the
     // allocation just published.
-    let next = android_zero_then(protection.sequence(), 131);
-    android_require_arguments(&next, 0x7fff_0000_e930, 0, 0);
+    let descriptor = 0x7fff_0000_e930;
+    let next = android_zero_then_args(protection.sequence(), 131, descriptor, 0, 0);
     if scenario == 12 {
-        return next.sequence();
+        return next;
     }
-    let name_sequence = android_register_altstack(next.sequence(), next.arguments()[0], stack);
+    let name_sequence = android_register_altstack(next, descriptor, stack);
     if scenario == 13 {
         return name_sequence;
     }
     // The supervisor verifies the live stack label. Bionic then requests
     // read-only protection for the ten RELRO pages of the interpreter.
-    let protection = android_zero_then(name_sequence, 10);
-    android_require_arguments(&protection, 0x6018_0000, 40_960, 1);
+    let protection = android_zero_then_args(name_sequence, 10, 0x6018_0000, 40_960, 1);
     if scenario == 14 {
-        return protection.sequence();
+        return protection;
     }
     // Name only the zero-fill part of the following writable load.
-    let name = android_zero_then(protection.sequence(), 157);
+    let name = android_zero_then(protection, 157);
     android_require_name(&name, 0x6018_d000, 114_688, 0x6000_d478);
     if scenario == 15 {
         return name.sequence();
     }
-    // The next protection request selects four pages inside that range.
-    let protection = android_zero_then(name.sequence(), 10);
-    android_require_arguments(&protection, 0x6019_8000, 16_384, 1);
-    protection.sequence()
+    // Bionic temporarily reopens its four libc globals pages for writing.
+    // Launch seventeen still stops before the first change.
+    let mut sequence = name.sequence();
+    for mode in [1u8, 3, 1] {
+        sequence = android_zero_then_args(sequence, 10, 0x6019_8000, 16_384, u64::from(mode));
+        if scenario == 16 {
+            return sequence;
+        }
+    }
+    // gettid takes no arguments. All projected words must be zero.
+    android_zero_then_args(sequence, 186, 0, 0, 0)
+}
+
+// Keep the next request and its full argument check in one place. Only
+// its sequence needs to survive until the next reply.
+#[cfg(android_observer)]
+#[inline(never)]
+fn android_zero_then_args(sequence: u64, number: u64, first: u64, second: u64, third: u64) -> u64 {
+    let next = android_zero_then(sequence, number);
+    android_require_arguments(&next, first, second, third);
+    next.sequence()
 }
 
 // Share the full tuple check for requests with up to three inputs.
@@ -954,9 +966,14 @@ fn android_require_name(name: &invocation, base: u64, bytes: u64, label: u64) {
 #[cfg(android_observer)]
 #[inline(never)]
 fn android_zero_then(sequence: u64, number: u64) -> invocation {
-    let receipt = android_zero_reply(sequence);
+    android_request(android_zero_reply(sequence) + 1, number)
+}
+
+#[cfg(android_observer)]
+#[inline(never)]
+fn android_request(sequence: u64, number: u64) -> invocation {
     let next = request();
-    android_require(next.sequence() == receipt + 1 && next.number() == number);
+    android_require(next.sequence() == sequence && next.number() == number);
     next
 }
 
@@ -972,7 +989,7 @@ fn android_zero_reply(sequence: u64) -> u64 {
 #[cfg(android_observer)]
 #[unsafe(no_mangle)]
 extern "C" fn anomalous_linux_veil_run(role: u64, scenario: u64) -> ! {
-    android_require(matches!(role, 1 | 2) && scenario <= 16);
+    android_require(matches!(role, 1 | 2) && scenario <= 17);
     // SAFETY: The initialized canary follows the inert 128-byte prefix.
     android_require(
         unsafe { ptr::read_volatile(ptr::addr_of!(anomalous_linux_veil_data_canary)) }
@@ -982,8 +999,7 @@ extern "C" fn anomalous_linux_veil_run(role: u64, scenario: u64) -> ! {
         call(5, [0; 6]);
         panic!("native peer exit returned");
     }
-    let first = request();
-    android_require(first.sequence() == 1 && first.number() == 158);
+    let first = android_request(1, 158);
     android_require_arguments(&first, 0x1002, 0x7fff_0000_fe28, 0);
     let held = if scenario == 0 {
         first.sequence()
