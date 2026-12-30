@@ -79,12 +79,22 @@ unsafe extern "C" {
     fn anomalous_linux_veil_failure_instruction() -> !;
 }
 
-// Keep one gate wrapper shared by all loader calls in the eight-page RX image.
-#[inline(never)]
+// Keep one gate wrapper in each image. Linux passes a full argument array.
+// Android passes the words separately so the compiler can share the stores
+// for unused arguments across calls in its single executable page.
+#[cfg_attr(android_observer, inline(always))]
+#[cfg_attr(not(android_observer), inline(never))]
 fn call(operation: u64, arguments: [u64; 6]) -> call_record {
+    let [a0, a1, a2, a3, a4, a5] = arguments;
+    call_words(operation, a0, a1, a2, a3, a4, a5)
+}
+
+#[cfg_attr(android_observer, inline(never))]
+#[cfg_attr(not(android_observer), inline(always))]
+fn call_words(operation: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> call_record {
     let mut record = call_record {
         operation,
-        arguments,
+        arguments: [a0, a1, a2, a3, a4, a5],
         status: u64::MAX,
         value: u64::MAX,
         auxiliary: u64::MAX,
@@ -433,7 +443,7 @@ fn android_require(valid: bool) {
 // All staged Android replies, including negative probes, check the complete
 // native receipt. Keep one copy of the gate and comparison for each profile.
 #[cfg(android_observer)]
-#[inline(never)]
+#[inline(always)]
 fn android_checked_call(
     operation: u64,
     arguments: [u64; 6],
@@ -441,7 +451,25 @@ fn android_checked_call(
     value: u64,
     auxiliary: u64,
 ) -> u64 {
-    let reply = call(operation, arguments);
+    // These native operations use at most four words. Check the tail
+    // before sharing the shorter representation, including for refusals.
+    let [a0, a1, a2, a3, 0, 0] = arguments else {
+        unreachable!()
+    };
+    android_checked_words(operation, [a0, a1, a2, a3], status, value, auxiliary)
+}
+
+#[cfg(android_observer)]
+#[inline(never)]
+fn android_checked_words(
+    operation: u64,
+    arguments: [u64; 4],
+    status: native_status,
+    value: u64,
+    auxiliary: u64,
+) -> u64 {
+    let [a0, a1, a2, a3] = arguments;
+    let reply = call(operation, [a0, a1, a2, a3, 0, 0]);
     android_require(
         reply.status == status as u64 && reply.value == value && reply.auxiliary == auxiliary,
     );
@@ -711,7 +739,14 @@ fn android_register(
         android_require(access.sequence() == 7);
         return access.sequence();
     }
-    android_access(access, acknowledged, mapping_base, token, scenario)
+    android_access(
+        access,
+        acknowledged,
+        mapping_base,
+        token,
+        scenario,
+        same_tid,
+    )
 }
 
 #[cfg(android_observer)]
@@ -721,6 +756,7 @@ fn android_access(
     mapping_base: u64,
     spent_token: u64,
     scenario: u64,
+    tid: u64,
 ) -> u64 {
     use anomalous_veil_protocol::loader_policy::android_faccessat;
 
@@ -753,7 +789,7 @@ fn android_access(
         android_require(next.sequence() == 8);
         return next.sequence();
     }
-    android_entropy(next, receipt, mapping_base, scenario)
+    android_entropy(next, receipt, mapping_base, scenario, tid)
 }
 
 #[cfg(android_observer)]
@@ -762,6 +798,7 @@ fn android_entropy(
     acknowledged: u64,
     mapping_base: u64,
     scenario: u64,
+    tid: u64,
 ) -> u64 {
     use anomalous_veil_protocol::{
         entropy_stage::{caller_entropy_stage_operation, entropy_bytes},
@@ -799,7 +836,7 @@ fn android_entropy(
         android_require(next.sequence() == 9);
         return next.sequence();
     }
-    android_second_mapping(next, receipt, mapping_base, scenario)
+    android_second_mapping(next, receipt, mapping_base, scenario, tid)
 }
 
 #[cfg(android_observer)]
@@ -808,6 +845,7 @@ fn android_second_mapping(
     acknowledged: u64,
     first_base: u64,
     scenario: u64,
+    tid: u64,
 ) -> u64 {
     use anomalous_veil_protocol::{loader_anonymous_policy, source_mapping::page_size};
 
@@ -820,7 +858,7 @@ fn android_second_mapping(
     if scenario == 8 {
         return name.sequence();
     }
-    android_name_mapping(name, receipt, base, intent.byte_length(), scenario)
+    android_name_mapping(name, receipt, base, intent.byte_length(), scenario, tid)
 }
 
 #[cfg(android_observer)]
@@ -837,6 +875,7 @@ fn android_name_mapping(
     base: u64,
     bytes: u64,
     scenario: u64,
+    tid: u64,
 ) -> u64 {
     android_require(receipt == 9);
     android_require_name(&name, base, bytes, 0x6000_1789);
@@ -849,7 +888,7 @@ fn android_name_mapping(
     }
     // The fixture has one ordinary thread. Return SCHED_OTHER (0) without
     // querying or changing the host scheduler.
-    let receipt = android_zero_reply(next);
+    let receipt = android_scalar_reply(next, 0);
     let allocation = request();
     let intent = anomalous_veil_protocol::loader_anonymous_policy::android_stack_mapping(
         allocation, receipt,
@@ -904,8 +943,29 @@ fn android_name_mapping(
             return sequence;
         }
     }
-    // gettid takes no arguments. All projected words must be zero.
-    android_zero_then_args(sequence, 186, 0, 0, 0)
+    android_thread_queries(sequence, tid, scenario)
+}
+
+#[cfg(android_observer)]
+fn android_thread_queries(sequence: u64, tid: u64, scenario: u64) -> u64 {
+    // Reuse the registered thread ID from this launch.
+    // Both gettid requests must hide all six unused argument words.
+    let mut receipt = android_scalar_reply(sequence, 0);
+    for _ in 0..2 {
+        let query = android_request(receipt + 1, 186);
+        android_require_arguments(&query, 0, 0, 0);
+        if scenario == 17 {
+            return query.sequence();
+        }
+        receipt = android_scalar_reply(query.sequence(), tid);
+    }
+    // Hold the next anonymous allocation without publishing any pages.
+    let mapping = android_request(receipt + 1, 9);
+    android_require(matches!(
+        mapping.arguments(),
+        [0, 4096, 3, 0x22, 0xffff_ffff, 0]
+    ));
+    mapping.sequence()
 }
 
 // Keep the next request and its full argument check in one place. Only
@@ -966,7 +1026,7 @@ fn android_require_name(name: &invocation, base: u64, bytes: u64, label: u64) {
 #[cfg(android_observer)]
 #[inline(never)]
 fn android_zero_then(sequence: u64, number: u64) -> invocation {
-    android_request(android_zero_reply(sequence) + 1, number)
+    android_request(android_scalar_reply(sequence, 0) + 1, number)
 }
 
 #[cfg(android_observer)]
@@ -977,19 +1037,19 @@ fn android_request(sequence: u64, number: u64) -> invocation {
     next
 }
 
-// Reject result 1 before each zero reply. Only a receipt for the pending
+// Reject a changed result first. Only a receipt for the pending
 // sequence lets the observer advance to the next request.
 #[cfg(android_observer)]
 #[inline(never)]
-fn android_zero_reply(sequence: u64) -> u64 {
-    android_complete(sequence, 1, 0, native_status::invalid);
-    android_complete(sequence, 0, 0, native_status::ok)
+fn android_scalar_reply(sequence: u64, result: u64) -> u64 {
+    android_complete(sequence, result + 1, 0, native_status::invalid);
+    android_complete(sequence, result, 0, native_status::ok)
 }
 
 #[cfg(android_observer)]
 #[unsafe(no_mangle)]
 extern "C" fn anomalous_linux_veil_run(role: u64, scenario: u64) -> ! {
-    android_require(matches!(role, 1 | 2) && scenario <= 17);
+    android_require(matches!(role, 1 | 2) && scenario <= 18);
     // SAFETY: The initialized canary follows the inert 128-byte prefix.
     android_require(
         unsafe { ptr::read_volatile(ptr::addr_of!(anomalous_linux_veil_data_canary)) }
