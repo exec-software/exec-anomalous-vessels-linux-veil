@@ -850,11 +850,12 @@ fn android_second_mapping(
         0x1_4000_0000,
         first_base,
     );
-    let name = android_request(10, 157); // prctl
+    android_require(receipt == 9);
+    let name = android_name_request(receipt, base, intent.byte_length(), 0x6000_1789);
     if scenario == 8 {
-        return name.sequence();
+        return name;
     }
-    android_name_mapping(name, receipt, base, intent.byte_length(), scenario, tid)
+    android_name_mapping(name, base, scenario, tid)
 }
 
 #[cfg(android_observer)]
@@ -865,20 +866,10 @@ const signal_stack_bytes: u64 = 32_768;
 // PR_SET_VMA, PR_SET_VMA_ANON_NAME. Bionic passes the same address and
 // byte count as the second allocation. The supervisor reads the live label.
 #[cfg(android_observer)]
-fn android_name_mapping(
-    name: invocation,
-    receipt: u64,
-    base: u64,
-    bytes: u64,
-    scenario: u64,
-    tid: u64,
-) -> u64 {
-    android_require(receipt == 9);
-    android_require_name(&name, base, bytes, 0x6000_1789);
-
+fn android_name_mapping(name: u64, base: u64, scenario: u64, tid: u64) -> u64 {
     // Only the pid is an input to sched_getscheduler. The supervisor
     // withholds unrelated registers after random-state initialization.
-    let next = android_zero_then_args(name.sequence(), 145, 0, 0, 0);
+    let next = android_zero_then_args(name, 145, 0, 0, 0);
     if scenario == 9 {
         return next;
     }
@@ -925,14 +916,18 @@ fn android_name_mapping(
         return protection;
     }
     // Name only the zero-fill part of the following writable load.
-    let name = android_zero_then(protection, 157);
-    android_require_name(&name, 0x6018_d000, 114_688, 0x6000_d478);
+    let name = android_name_request(
+        android_scalar_reply(protection, 0),
+        0x6018_d000,
+        114_688,
+        0x6000_d478,
+    );
     if scenario == 15 {
-        return name.sequence();
+        return name;
     }
     // Bionic temporarily reopens its four libc globals pages for writing.
     // Launch seventeen still stops before the first change.
-    let mut sequence = name.sequence();
+    let mut sequence = name;
     for mode in [1u8, 3, 1] {
         sequence = android_zero_then_args(sequence, 10, 0x6019_8000, 16_384, u64::from(mode));
         if scenario == 16 {
@@ -967,9 +962,14 @@ fn android_thread_queries(sequence: u64, tid: u64, scenario: u64) -> u64 {
     // Reject both a second page and the existing stack base. Only
     // the new allocation can supply the following PR_SET_VMA span.
     let (page, receipt) = android_publish_mapping(mapping.sequence(), 4096, 8192, 7 << 30, 6 << 30);
-    let name = android_request(receipt + 1, 157);
-    android_require_name(&name, page, 4096, 0x6000_9406);
-    name.sequence()
+    let name = android_name_request(receipt, page, 4096, 0x6000_9406);
+    if scenario == 19 {
+        return name;
+    }
+    let receipt = android_scalar_reply(name, 0);
+    let next = request();
+    android_require(next.sequence() == receipt + 1);
+    next.sequence()
 }
 
 // Keep the next request and its full argument check in one place. Only
@@ -1011,20 +1011,25 @@ fn android_register_altstack(sequence: u64, address: u64, stack: u64) -> u64 {
     android_require(
         descriptor[0] == suffix && descriptor[1] as u32 == 0 && descriptor[2] == signal_stack_bytes,
     );
-    let name = android_zero_then(sequence, 157);
     // PR_SET_VMA must name exactly the registered suffix.
-    android_require_name(&name, suffix, signal_stack_bytes, 0x6000_89c6);
-    name.sequence()
+    android_name_request(
+        android_scalar_reply(sequence, 0),
+        suffix,
+        signal_stack_bytes,
+        0x6000_89c6,
+    )
 }
 
 #[cfg(android_observer)]
 #[inline(never)]
-fn android_require_name(name: &invocation, base: u64, bytes: u64, label: u64) {
+fn android_name_request(receipt: u64, base: u64, bytes: u64, label: u64) -> u64 {
+    let name = android_request(receipt + 1, 157);
     android_require(matches!(
         name.arguments(),
         [0x5356_4d41, 0, address, length, pointer, 0]
             if address == base && length == bytes && pointer == label
     ));
+    name.sequence()
 }
 
 #[cfg(android_observer)]
@@ -1053,7 +1058,7 @@ fn android_scalar_reply(sequence: u64, result: u64) -> u64 {
 #[cfg(android_observer)]
 #[unsafe(no_mangle)]
 extern "C" fn anomalous_linux_veil_run(role: u64, scenario: u64) -> ! {
-    android_require(matches!(role, 1 | 2) && scenario <= 19);
+    android_require(matches!(role, 1 | 2) && scenario <= 20);
     // SAFETY: The initialized canary follows the inert 128-byte prefix.
     android_require(
         unsafe { ptr::read_volatile(ptr::addr_of!(anomalous_linux_veil_data_canary)) }
