@@ -456,19 +456,26 @@ fn android_checked_call(
     let [a0, a1, a2, a3, 0, 0] = arguments else {
         unreachable!()
     };
-    android_checked_words(operation, [a0, a1, a2, a3], status, value, auxiliary)
+    android_checked_words(operation, a0, a1, a2, a3, status, (value, auxiliary))
 }
 
 #[cfg(android_observer)]
 #[inline(never)]
 fn android_checked_words(
     operation: u64,
-    arguments: [u64; 4],
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
     status: native_status,
-    value: u64,
-    auxiliary: u64,
+    success: (u64, u64),
 ) -> u64 {
-    let [a0, a1, a2, a3] = arguments;
+    // Every refusal must leave both receipt words zero.
+    let (value, auxiliary) = if status == native_status::ok {
+        success
+    } else {
+        (0, 0)
+    };
     let reply = call(operation, [a0, a1, a2, a3, 0, 0]);
     android_require(
         reply.status == status as u64 && reply.value == value && reply.auxiliary == auxiliary,
@@ -492,11 +499,6 @@ fn android_complete_with_count(
     status: native_status,
     copied: u64,
 ) -> u64 {
-    let receipt = if status == native_status::ok {
-        sequence
-    } else {
-        0
-    };
     android_checked_call(
         complete_operation,
         [
@@ -508,7 +510,7 @@ fn android_complete_with_count(
             0,
         ],
         status,
-        receipt,
+        sequence,
         copied,
     )
 }
@@ -540,27 +542,17 @@ fn android_address_stage(
         ),
         _ => unreachable!(),
     };
-    let (token, bytes) = if status == native_status::ok {
-        (sequence, length)
-    } else {
-        (0, 0)
-    };
-    android_checked_call(operation, arguments, status, token, bytes)
+    android_checked_call(operation, arguments, status, sequence, length)
 }
 
 #[cfg(android_observer)]
 #[inline(never)]
 fn android_read(sequence: u64, source: u64, destination: u64, length: u64, status: native_status) {
-    let copied = if status == native_status::ok {
-        length
-    } else {
-        0
-    };
     android_checked_call(
         anomalous_veil_protocol::caller_read_operation,
         [sequence, source, destination, length, 0, 0],
         status,
-        copied,
+        length,
         0,
     );
 }
@@ -631,22 +623,21 @@ fn android_identity(getpid: invocation, acknowledged: u64, fs_token: u64, scenar
     }
 }
 
-// All three placements reject a changed length, a duplicate stage and a
+// All four placements reject a changed length, a duplicate stage and a
 // completion naming the wrong base. Share the full exchange in one RX page.
 #[cfg(android_observer)]
 #[inline(never)]
 fn android_publish_mapping(
-    intent: anomalous_veil_protocol::loader_anonymous_policy::anonymous_mapping_intent,
+    sequence: u64,
+    length: u64,
     wrong_length: u64,
     expected_base: u64,
-    rounded_length: u64,
     wrong_base: u64,
 ) -> (u64, u64) {
     use anomalous_veil_protocol::anonymous_mapping::{
         anonymous_mapping_call, anonymous_mapping_operation,
     };
 
-    let sequence = intent.sequence();
     let stage = |length, status, base, bytes| {
         android_checked_call(
             anonymous_mapping_operation,
@@ -657,8 +648,8 @@ fn android_publish_mapping(
         )
     };
     stage(wrong_length, native_status::invalid, 0, 0);
-    let length = intent.byte_length();
-    let base = stage(length, native_status::ok, expected_base, rounded_length);
+    let rounded = length.next_multiple_of(anomalous_veil_protocol::source_mapping::page_size);
+    let base = stage(length, native_status::ok, expected_base, rounded);
     stage(length, native_status::invalid, 0, 0);
     android_complete(sequence, wrong_base, sequence, native_status::invalid);
     let receipt = android_complete(sequence, base, sequence, native_status::ok);
@@ -676,10 +667,10 @@ fn android_mapping(
     // The Linux two-page length must not reserve this Bionic request.
     const thread_base: u64 = 0x1_0000_0000;
     let (base, receipt) = android_publish_mapping(
-        intent,
+        intent.sequence(),
+        intent.byte_length(),
         2 * page_size,
         thread_base,
-        intent.byte_length(),
         thread_base + page_size,
     );
 
@@ -852,8 +843,13 @@ fn android_second_mapping(
     let intent = loader_anonymous_policy::android_second_mapping(mapping, acknowledged).unwrap();
     // A page-sized request and the still-live TLS base both describe
     // different placements. Neither can complete this allocation.
-    let (base, receipt) =
-        android_publish_mapping(intent, page_size, 0x1_4000_0000, page_size, first_base);
+    let (base, receipt) = android_publish_mapping(
+        intent.sequence(),
+        intent.byte_length(),
+        page_size,
+        0x1_4000_0000,
+        first_base,
+    );
     let name = android_request(10, 157); // prctl
     if scenario == 8 {
         return name.sequence();
@@ -900,10 +896,10 @@ fn android_name_mapping(
     // The guard alone is too short. A reply reusing the still-live
     // random-state address cannot complete this new allocation either.
     let (stack, receipt) = android_publish_mapping(
-        intent,
+        intent.sequence(),
+        intent.byte_length(),
         stack_guard_bytes,
         6 << 30,
-        intent.byte_length(),
         base,
     );
     let protection = android_request(receipt + 1, 10);
@@ -959,13 +955,21 @@ fn android_thread_queries(sequence: u64, tid: u64, scenario: u64) -> u64 {
         }
         receipt = android_scalar_reply(query.sequence(), tid);
     }
-    // Hold the next anonymous allocation without publishing any pages.
+    // Require the exact private, writable page requested after both queries.
     let mapping = android_request(receipt + 1, 9);
     android_require(matches!(
         mapping.arguments(),
         [0, 4096, 3, 0x22, 0xffff_ffff, 0]
     ));
-    mapping.sequence()
+    if scenario == 18 {
+        return mapping.sequence();
+    }
+    // Reject both a second page and the existing stack base. Only
+    // the new allocation can supply the following PR_SET_VMA span.
+    let (page, receipt) = android_publish_mapping(mapping.sequence(), 4096, 8192, 7 << 30, 6 << 30);
+    let name = android_request(receipt + 1, 157);
+    android_require_name(&name, page, 4096, 0x6000_9406);
+    name.sequence()
 }
 
 // Keep the next request and its full argument check in one place. Only
@@ -1049,7 +1053,7 @@ fn android_scalar_reply(sequence: u64, result: u64) -> u64 {
 #[cfg(android_observer)]
 #[unsafe(no_mangle)]
 extern "C" fn anomalous_linux_veil_run(role: u64, scenario: u64) -> ! {
-    android_require(matches!(role, 1 | 2) && scenario <= 18);
+    android_require(matches!(role, 1 | 2) && scenario <= 19);
     // SAFETY: The initialized canary follows the inert 128-byte prefix.
     android_require(
         unsafe { ptr::read_volatile(ptr::addr_of!(anomalous_linux_veil_data_canary)) }
