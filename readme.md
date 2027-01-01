@@ -19,8 +19,8 @@ edit the mounted checkout and run these commands from this unit's directory.
 
 ## Android linker checkpoint
 
-Version `v10` adds a twentieth launch of the pinned Android 16
-x86-64 linker. Launch twelve stops at `mprotect`. Launch thirteen protects
+Version `v11` exercises 21 launches of the pinned Android 16 x86-64
+linker. Launch twelve stops at `mprotect`. Launch thirteen protects
 the first 16 KiB of the 48 KiB allocation and stops at `sigaltstack`.
 
 In launch fourteen the observer reads Bionic's 24-byte `stack_t` under
@@ -65,9 +65,17 @@ proposal fails, a 4096-byte proposal reserves one page at `0x1c0000000`,
 and a duplicate proposal fails. A completion naming the stack base
 `0x180000000` must fail with the same token of 23 that succeeds for
 the new page. The observer checks the receipt before holding request 24,
-a `prctl` to name exactly that page `bionic_alloc_small_objects`. The
-naming request, signal delivery and entry into the dynamic program
-remain open.
+a `prctl` to name exactly that page `bionic_alloc_small_objects`.
+
+Launch twenty-one checks that the same naming request rejects 1 and
+accepts 0. The observer verifies all five `prctl` arguments and the
+unused sixth word. The supervisor reads the label from the interpreter
+and applies it to the page for the lifetime of this launch. The observer
+checks the receipt for request 24 before reading request 25, a second
+`mmap` with the same six arguments as request 23. The observer checks
+the new sequence and all six arguments, then retires the caller
+without allocating a second page. Signal delivery and entry into the
+dynamic program remain open.
 
 Use the [Android fixture instructions](https://github.com/exec-software/exec-anomalous-tools-android-ndk/blob/main/README.md)
 to set `ANOMALOUS_ANDROID_PROGRAM` and `ANOMALOUS_ANDROID_RUNTIME`.

@@ -863,8 +863,6 @@ const stack_guard_bytes: u64 = 16_384;
 #[cfg(android_observer)]
 const signal_stack_bytes: u64 = 32_768;
 
-// PR_SET_VMA, PR_SET_VMA_ANON_NAME. Bionic passes the same address and
-// byte count as the second allocation. The supervisor reads the live label.
 #[cfg(android_observer)]
 fn android_name_mapping(name: u64, base: u64, scenario: u64, tid: u64) -> u64 {
     // Only the pid is an input to sched_getscheduler. The supervisor
@@ -950,26 +948,33 @@ fn android_thread_queries(sequence: u64, tid: u64, scenario: u64) -> u64 {
         }
         receipt = android_scalar_reply(query.sequence(), tid);
     }
-    // Require the exact private, writable page requested after both queries.
+    let mapping = android_allocator_request(receipt);
+    if scenario == 18 {
+        return mapping;
+    }
+    // Reject both a second page and the existing stack base. Only
+    // the new allocation can supply the following PR_SET_VMA span.
+    let (page, receipt) = android_publish_mapping(mapping, 4096, 8192, 7 << 30, 6 << 30);
+    let name = android_name_request(receipt, page, 4096, 0x6000_9406);
+    if scenario == 19 {
+        return name;
+    }
+    // Only the naming receipt for the first allocator page advances
+    // Bionic to the next allocation. Leave the second page unallocated.
+    android_allocator_request(android_scalar_reply(name, 0))
+}
+
+// Bionic uses the same six words for both 4 KiB requests, including
+// the descriptor zero-extended through R8D. Their tickets differ.
+#[cfg(android_observer)]
+#[inline(never)]
+fn android_allocator_request(receipt: u64) -> u64 {
     let mapping = android_request(receipt + 1, 9);
     android_require(matches!(
         mapping.arguments(),
         [0, 4096, 3, 0x22, 0xffff_ffff, 0]
     ));
-    if scenario == 18 {
-        return mapping.sequence();
-    }
-    // Reject both a second page and the existing stack base. Only
-    // the new allocation can supply the following PR_SET_VMA span.
-    let (page, receipt) = android_publish_mapping(mapping.sequence(), 4096, 8192, 7 << 30, 6 << 30);
-    let name = android_name_request(receipt, page, 4096, 0x6000_9406);
-    if scenario == 19 {
-        return name;
-    }
-    let receipt = android_scalar_reply(name, 0);
-    let next = request();
-    android_require(next.sequence() == receipt + 1);
-    next.sequence()
+    mapping.sequence()
 }
 
 // Keep the next request and its full argument check in one place. Only
@@ -977,7 +982,7 @@ fn android_thread_queries(sequence: u64, tid: u64, scenario: u64) -> u64 {
 #[cfg(android_observer)]
 #[inline(never)]
 fn android_zero_then_args(sequence: u64, number: u64, first: u64, second: u64, third: u64) -> u64 {
-    let next = android_zero_then(sequence, number);
+    let next = android_request(android_scalar_reply(sequence, 0) + 1, number);
     android_require_arguments(&next, first, second, third);
     next.sequence()
 }
@@ -1020,6 +1025,8 @@ fn android_register_altstack(sequence: u64, address: u64, stack: u64) -> u64 {
     )
 }
 
+// All four PR_SET_VMA calls use PR_SET_VMA_ANON_NAME. Check each
+// range and the exact label pointer. The supervisor reads the live bytes.
 #[cfg(android_observer)]
 #[inline(never)]
 fn android_name_request(receipt: u64, base: u64, bytes: u64, label: u64) -> u64 {
@@ -1030,12 +1037,6 @@ fn android_name_request(receipt: u64, base: u64, bytes: u64, label: u64) -> u64 
             if address == base && length == bytes && pointer == label
     ));
     name.sequence()
-}
-
-#[cfg(android_observer)]
-#[inline(never)]
-fn android_zero_then(sequence: u64, number: u64) -> invocation {
-    android_request(android_scalar_reply(sequence, 0) + 1, number)
 }
 
 #[cfg(android_observer)]
